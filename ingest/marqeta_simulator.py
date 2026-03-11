@@ -1,8 +1,44 @@
 from datetime import datetime, timezone, timedelta
-from kafka import KafkaProducer
 from collections import deque
 from dotenv import load_dotenv
-import os, requests, time, random, json, uuid
+import os, requests, time, random, json, uuid, argparse
+
+# ──────────────────────────────────────────────
+# CLI argument parsing (must come before module-level side-effects)
+# ──────────────────────────────────────────────
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="FraudOut Transaction Simulator",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Offline simulation — no Marqeta API, no Kafka
+  python ingest/marqeta_simulator.py --offline --count 10
+
+  # Offline with slower pace
+  python ingest/marqeta_simulator.py --offline --count 50 --interval 2
+
+  # Live mode (requires .env with real Marqeta creds + running Kafka)
+  python ingest/marqeta_simulator.py
+        """,
+    )
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="Run in offline simulation mode (no Marqeta API or Kafka needed)"
+    )
+    parser.add_argument(
+        "--count", type=int, default=20,
+        help="Number of transactions to generate in offline mode (default: 20, 0 = infinite)"
+    )
+    parser.add_argument(
+        "--interval", type=float, default=1.0,
+        help="Mean seconds between transactions in offline mode (default: 1.0)"
+    )
+    parser.add_argument(
+        "--no-file", action="store_true",
+        help="In offline mode, skip writing output file (console only)"
+    )
+    return parser.parse_args()
 
 
 # Load environment variables from .env file
@@ -21,34 +57,6 @@ KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
 KAFKA_TOPICS = os.getenv("KAFKA_TOPICS")
 
 PRODUCER_ID = os.getenv("PRODUCER_ID", "default")
-
-# Kafka Message Producer. It sends data (messages) to a Kafka message queue service. 
-# This is usually the first link in a large data processing system, responsible for sending data from the source (e.g., transaction simulator) into the processing pipeline.
-producer = KafkaProducer(
-    bootstrap_servers = KAFKA_BOOTSTRAP_SERVERS,
-    value_serializer = lambda v: json.dumps(v).encode('utf-8'),
-    key_serializer = lambda k: json.dumps(k).encode('utf-8'),
-    linger_ms = 10, # wait up to 10ms before sending batch
-    acks = -1, # wait for all replicas to acknowledge. This ensures data durability. 
-    # acks = 0, # fire and forget. This is faster but risks data loss.
-    # acks = 1, # wait for leader to acknowledge. This is a balance
-    # acks = -1, # same as "all". This is the strongest guarantee. Suitable for critical data.
-    retries = 5 # retry up to 5 times on failure
-)
-
-# Ensure all required environment variables are set
-if not all([BASE, KEY, SECRET, TXN_POST_PATH, CARD_TOKEN]):
-    raise SystemExit("Missing one or more required environment variables.")
-
-# Test connection to Marqeta API
-def test_connection():
-    url = f"{BASE}{TXN_POST_PATH}"
-    response = requests.get(url, auth=(KEY, SECRET))
-    if response.status_code != 200:
-        raise SystemExit(f"Failed to connect to Marqeta API: {response.status_code} - {response.text}")
-    else:
-        data = response.json()
-        print(data)
 
 # Poisson distribution for number of transactions per interval (lambda=1)
 def poisson_sleep(mean_interval=MEAN_INTERVAL):
@@ -346,7 +354,7 @@ def enrich_kafka_data(response_json: dict, original_payload: dict) -> dict:
     return response_json
 
 # Post the transaction to Marqeta API
-def post_transaction(session, payload: dict) -> dict:
+def post_transaction(session, payload: dict, producer=None) -> dict:
     url = f"{BASE}{TXN_POST_PATH}"
     headers = {
         "Content-Type": "application/json"
@@ -357,12 +365,13 @@ def post_transaction(session, payload: dict) -> dict:
         txn_key = response_json.get("transaction",{}).get("token","")
         response_json = enrich_kafka_data(response_json, payload)
         # Send the transaction data to Kafka topic(s)
-        try:
-            producer.send(KAFKA_TOPICS, key=txn_key, value=response_json) # asynchronous
-            producer.flush(timeout=2.0) # ensure all messages are sent within 2 seconds
-            print(f"Sent transaction to Kafka topic(s) {KAFKA_TOPICS}")
-        except Exception as e:
-            print(f"Error sending to Kafka: {e}")
+        if producer:
+            try:
+                producer.send(KAFKA_TOPICS, key=txn_key, value=response_json) # asynchronous
+                producer.flush(timeout=2.0) # ensure all messages are sent within 2 seconds
+                print(f"Sent transaction to Kafka topic(s) {KAFKA_TOPICS}")
+            except Exception as e:
+                print(f"Error sending to Kafka: {e}")
 
         return response_json
     else:
@@ -398,18 +407,71 @@ def track_recent_counts(card_token: str, ts_iso: str) -> int:
 
     return len(dq)
 
-# Example usage for NOW
-def main():
-    print(f"Posting simulated transactions to Marqeta API - {BASE}{TXN_POST_PATH}")
+
+# ──────────────────────────────────────────────
+# Offline simulation: build a fake Marqeta-style response
+# ──────────────────────────────────────────────
+def simulate_response(payload: dict) -> dict:
+    """
+    Build a fake response that mirrors the structure Marqeta would return.
+    This lets the downstream Spark pipeline parse the same JSON shape.
+    """
+    txn_token = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    response = {
+        "transaction": {
+            "type": payload.get("type", "authorization"),
+            "token": txn_token,
+            "amount": payload.get("amount", 0.0),
+            "network": payload.get("network", "VISA"),
+            "created_time": now_iso,
+            "user_transaction_time": payload.get("user_transaction_time", now_iso),
+            "currency_code": payload.get("currency", CURRENCY),
+            "state": "COMPLETION",
+            "user_token": f"USER_{random.randint(1000, 9999)}",
+            "card_token": payload.get("card_token", "OFFLINE_CARD"),
+            "card_acceptor": payload.get("card_acceptor", {}),
+        },
+        "event_metadata": payload.get("event_metadata", {}),
+    }
+    return response
+
+
+# ──────────────────────────────────────────────
+# Main entry points
+# ──────────────────────────────────────────────
+def main_online():
+    """Original live mode: POST to Marqeta API → Kafka."""
+    from kafka import KafkaProducer
+
+    # Validate required env vars for live mode
+    if not all([BASE, KEY, SECRET, TXN_POST_PATH, CARD_TOKEN]):
+        raise SystemExit("Missing one or more required environment variables for live mode.\n"
+                         "Hint: run with --offline to skip API/Kafka requirements.")
+
+    # Kafka Message Producer
+    producer = KafkaProducer(
+        bootstrap_servers = KAFKA_BOOTSTRAP_SERVERS,
+        value_serializer = lambda v: json.dumps(v).encode('utf-8'),
+        key_serializer = lambda k: json.dumps(k).encode('utf-8'),
+        linger_ms = 10,
+        acks = -1,
+        retries = 5
+    )
+
+    print(f"Posting simulated transactions to Marqeta API — {BASE}{TXN_POST_PATH}")
     last_txn = None
     with requests.Session() as session:
-        # test_connection() # Test connection at the start
         while True:
             try:
                 payload = build_payload()
-                count_in_window = track_recent_counts(payload.get("event_metadata", {}).get("synthetic_card_id"), payload['user_transaction_time'])
+                count_in_window = track_recent_counts(
+                    payload.get("event_metadata", {}).get("synthetic_card_id"),
+                    payload['user_transaction_time']
+                )
                 payload = assign_true_fraud(payload, last_txn, recent_same_card_count=count_in_window)
-                response = post_transaction(session, payload)
+                response = post_transaction(session, payload, producer=producer)
                 if response:
                     print(f"Posted transaction: {json.dumps(response)}")
                     last_txn = payload
@@ -420,5 +482,104 @@ def main():
             time.sleep(poisson_sleep(MEAN_INTERVAL))
 
 
+def main_offline(count: int = 20, interval: float = 1.0, write_file: bool = True):
+    """
+    Offline simulation mode: generate transactions locally.
+    No Marqeta API, no Kafka — just realistic data to your console and a file.
+    """
+    output_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output")
+    output_path = os.path.join(output_dir, "sim_transactions.jsonl")
+
+    if write_file:
+        os.makedirs(output_dir, exist_ok=True)
+
+    infinite = (count == 0)
+    generated = 0
+    fraud_count = 0
+    last_txn = None
+
+    banner = f"""
+╔══════════════════════════════════════════════════════╗
+║          FraudOut  —  Offline Simulation Mode        ║
+╠══════════════════════════════════════════════════════╣
+║  Transactions : {"infinite (Ctrl+C to stop)" if infinite else f"{count:<34}"}║
+║  Interval     : {f"~{interval}s (Poisson)":<34}║
+║  Output file  : {("disabled" if not write_file else "output/sim_transactions.jsonl"):<34}║
+╚══════════════════════════════════════════════════════╝
+"""
+    print(banner)
+
+    file_handle = None
+    if write_file:
+        file_handle = open(output_path, "w", encoding="utf-8")
+
+    try:
+        while infinite or generated < count:
+            payload = build_payload()
+            card_id = payload.get("event_metadata", {}).get("synthetic_card_id")
+            count_in_window = track_recent_counts(card_id, payload['user_transaction_time'])
+            payload = assign_true_fraud(payload, last_txn, recent_same_card_count=count_in_window)
+
+            # Build fake Marqeta-style response
+            response = simulate_response(payload)
+
+            # Enrich with event_metadata (same as live path)
+            response = enrich_kafka_data(response, payload)
+
+            generated += 1
+            is_fraud = response.get("event_metadata", {}).get("truth_fraud", 0)
+            fraud_count += is_fraud
+
+            # Pretty console output
+            txn = response.get("transaction", {})
+            meta = response.get("event_metadata", {})
+            fraud_flag = "🚨 FRAUD" if is_fraud else "✅ OK"
+            print(
+                f"[{generated:>4}] {fraud_flag}  "
+                f"${txn.get('amount', 0):>9,.2f}  "
+                f"MCC={txn.get('card_acceptor', {}).get('mcc', '?'):<5}  "
+                f"Country={meta.get('country_code', '??')}  "
+                f"Card={meta.get('synthetic_card_id', '?')}  "
+                f"Prob={meta.get('truth_score_prob', 0):.3f}"
+            )
+
+            # Write to file
+            if file_handle:
+                file_handle.write(json.dumps(response) + "\n")
+
+            last_txn = payload
+
+            if infinite or generated < count:
+                time.sleep(poisson_sleep(interval))
+
+    except KeyboardInterrupt:
+        print("\n\n⏹  Simulation stopped by user.")
+
+    finally:
+        if file_handle:
+            file_handle.close()
+
+    # Summary
+    fraud_rate = (fraud_count / generated * 100) if generated > 0 else 0
+    print(f"""
+═══════════════════════════════════════
+  Simulation Complete
+  Total transactions : {generated}
+  Fraudulent         : {fraud_count} ({fraud_rate:.1f}%)
+  Legitimate         : {generated - fraud_count} ({100 - fraud_rate:.1f}%)
+{"  Output file        : " + output_path if write_file else ""}
+═══════════════════════════════════════
+""")
+
+
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+
+    if args.offline:
+        main_offline(
+            count=args.count,
+            interval=args.interval,
+            write_file=not args.no_file,
+        )
+    else:
+        main_online()
